@@ -99,6 +99,6 @@ export const server = http.createServer(async (req, res) => {
   } catch { res.writeHead(500); res.end('error') }
 })
 if (process.argv[1] && import.meta.url === new URL('file://' + process.argv[1]).href) {
-  if (!ADMIN_PASSWORD || ADMIN_PASSWORD.length < 12) { console.error('Set ADMIN_PASSWORD (12+ chars)'); process.exit(1) }
+  if (!ADMIN_TOKEN || ADMIN_TOKEN.length < 12) { console.error('Set ADMIN_TOKEN (12+ chars)'); process.exit(1) }
   server.listen(PORT, () => console.log('monitor listening on', PORT)); process.on('SIGTERM', () => { save(); process.exit(0) })
 }
