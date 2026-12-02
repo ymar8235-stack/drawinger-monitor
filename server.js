@@ -1,0 +1,92 @@
+// Drawinger monitor: anonymous heartbeat counter + password-protected dashboard + global kill/message switch. No dependencies (Node 18+).
+// Privacy: a heartbeat carries only a random install id and the app version. IP addresses and user agents are never read, logged or stored.
+import http from 'node:http'
+import fs from 'node:fs'
+import crypto from 'node:crypto'
+
+const PORT = Number(process.env.PORT || 8080)
+const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || ''
+const DATA = process.env.DATA_FILE || './data.json'
+const LIVE_MS = Number(process.env.LIVE_MS || 15 * 60 * 1000) // "live" = heartbeat within this window (app pings every 10 min)
+const MAX_IDS = 200000
+const ID_RE = /^[a-f0-9]{32}$/, VER_RE = /^\d{1,3}\.\d{1,3}\.\d{1,3}(?:-[A-Za-z0-9.]{1,16})?$/
+
+let state = { installs: {}, kill: { active: false, mode: 'message', message: '', updated: 0 } }
+try { state = { ...state, ...JSON.parse(fs.readFileSync(DATA, 'utf8')) } } catch { /* first run */ }
+let dirty = false
+const save = () => { if (!dirty) return; dirty = false; try { fs.writeFileSync(DATA + '.tmp', JSON.stringify(state)); fs.renameSync(DATA + '.tmp', DATA) } catch { /* disk may be read-only; counts then live in memory */ } }
+setInterval(save, 30000).unref()
+
+export function heartbeat(id, v, now = Date.now()) {
+  if (typeof id !== 'string' || !ID_RE.test(id) || typeof v !== 'string' || !VER_RE.test(v)) return false
+  const cur = state.installs[id]
+  if (!cur) { if (Object.keys(state.installs).length >= MAX_IDS) return false; state.installs[id] = { f: now, l: now, v } } else { cur.l = now; cur.v = v }
+  dirty = true; return true
+}
+export function stats(now = Date.now()) {
+  let live = 0, total = 0; const versions = {}, daily = {}
+  for (const k in state.installs) { const i = state.installs[k]; total++; if (now - i.l <= LIVE_MS) live++; versions[i.v] = (versions[i.v] || 0) + 1; const d = new Date(i.l).toISOString().slice(0, 10); daily[d] = (daily[d] || 0) + 1 }
+  return { live, total, versions, daily }
+}
+export const getKill = () => state.kill
+export function setKill(active, mode, message) {
+  state.kill = { active: !!active, mode: mode === 'block' ? 'block' : 'message', message: String(message || '').slice(0, 500), updated: Date.now() }; dirty = true; save(); return state.kill
+}
+
+const buckets = new Map() // global (not per-IP: we never read IPs) flood guard
+function floodOk(now) { const k = Math.floor(now / 1000), n = (buckets.get(k) || 0) + 1; buckets.set(k, n); for (const b of buckets.keys()) if (b < k - 5) buckets.delete(b); return n <= 200 }
+
+const eq = (a, b) => { const x = crypto.createHash('sha256').update(String(a)).digest(), y = crypto.createHash('sha256').update(String(b)).digest(); return crypto.timingSafeEqual(x, y) }
+function authed(req) {
+  if (!ADMIN_PASSWORD) return false
+  const h = req.headers.authorization || ''; if (!h.startsWith('Basic ')) return false
+  const [, ...rest] = Buffer.from(h.slice(6), 'base64').toString().split(':'); return eq(rest.join(':'), ADMIN_PASSWORD)
+}
+const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]))
+const body = req => new Promise((ok, bad) => { let b = ''; req.on('data', c => { b += c; if (b.length > 4096) { bad(new Error('big')); req.destroy() } }); req.on('end', () => ok(b)); req.on('error', bad) })
+const json = (res, code, o, extra = {}) => { res.writeHead(code, { 'content-type': 'application/json', 'cache-control': 'no-store', 'access-control-allow-origin': '*', ...extra }); res.end(JSON.stringify(o)) }
+
+function dashboard() {
+  const s = stats(), k = getKill(), rows = Object.entries(s.versions).sort().map(([v, n]) => `<tr><td>${esc(v)}</td><td>${n}</td></tr>`).join('')
+  const days = Object.entries(s.daily).sort().slice(-14).map(([d, n]) => `<tr><td>${esc(d)}</td><td>${n}</td></tr>`).join('')
+  return `<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>Drawinger monitor</title>
+<style>body{font:16px system-ui;background:#16171b;color:#eee;max-width:640px;margin:24px auto;padding:0 16px}h1{color:#ff6a00}.c{display:flex;gap:12px}.b{flex:1;background:#23252b;border-radius:12px;padding:16px;text-align:center}.b b{display:block;font-size:40px;color:#ff6a00}table{width:100%;border-collapse:collapse;margin:8px 0}td{border-bottom:1px solid #333;padding:6px}textarea,select,button{font:inherit;width:100%;margin:6px 0;padding:8px;border-radius:8px;border:1px solid #444;background:#23252b;color:#eee}button{background:#ff6a00;color:#000;border:0;font-weight:700}</style>
+<h1>Drawinger monitor</h1><div class=c><div class=b><b>${s.live}</b>live now</div><div class=b><b>${s.total}</b>total installs seen</div></div>
+<h3>Versions</h3><table>${rows || '<tr><td>none yet</td></tr>'}</table><h3>Last 14 days (installs by last seen day)</h3><table>${days || '<tr><td>none yet</td></tr>'}</table>
+<h3>Kill / message switch (everyone)</h3><p>Now: <b>${k.active ? 'ON (' + esc(k.mode) + ')' : 'off'}</b> ${esc(k.message)}</p>
+<form method=post action=/admin/kill><input type=hidden name=csrf value="${csrfToken()}"><select name=active><option value=0${k.active ? '' : ' selected'}>Off</option><option value=1${k.active ? ' selected' : ''}>On</option></select>
+<select name=mode><option value=message${k.mode === 'message' ? ' selected' : ''}>Show message only</option><option value=block${k.mode === 'block' ? ' selected' : ''}>Block the app with the message</option></select>
+<textarea name=message rows=3 maxlength=500 placeholder="Message shown to users">${esc(k.message)}</textarea><button>Save</button></form>
+<p style="color:#888;font-size:13px">Counts are anonymous random install ids. No IPs are stored. Live = heartbeat within ${Math.round(LIVE_MS / 60000)} min.</p>`
+}
+const csrfSecret = crypto.randomBytes(16).toString('hex')
+function csrfToken() { return crypto.createHmac('sha256', csrfSecret).update('kill').digest('hex') }
+
+export const server = http.createServer(async (req, res) => {
+  try {
+    const u = new URL(req.url, 'http://x'), now = Date.now()
+    if (req.method === 'OPTIONS') { res.writeHead(204, { 'access-control-allow-origin': '*', 'access-control-allow-methods': 'POST, GET', 'access-control-allow-headers': 'content-type' }); return res.end() }
+    if (u.pathname === '/health') return json(res, 200, { ok: true })
+    if (u.pathname === '/v1/hb' && req.method === 'POST') {
+      if (!floodOk(now)) return json(res, 429, { ok: false })
+      let o; try { o = JSON.parse(await body(req)) } catch { return json(res, 400, { ok: false }) }
+      if (!heartbeat(o.id, o.v, now)) return json(res, 400, { ok: false })
+      const k = getKill(); return json(res, 200, { ok: true, kill: k.active ? { mode: k.mode, message: k.message } : null })
+    }
+    if (u.pathname.startsWith('/admin')) {
+      if (!authed(req)) { res.writeHead(401, { 'www-authenticate': 'Basic realm="Drawinger monitor"', 'content-type': 'text/plain' }); return res.end('Login required') }
+      if (u.pathname === '/admin' && req.method === 'GET') { res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' }); return res.end(dashboard()) }
+      if (u.pathname === '/admin/kill' && req.method === 'POST') {
+        const f = new URLSearchParams(await body(req))
+        if (!eq(f.get('csrf') || '', csrfToken())) { res.writeHead(403); return res.end('bad token') }
+        setKill(f.get('active') === '1', f.get('mode'), f.get('message')); res.writeHead(303, { location: '/admin' }); return res.end()
+      }
+      if (u.pathname === '/admin/stats.json') return json(res, 200, stats(now))
+    }
+    res.writeHead(404); res.end('not found')
+  } catch { res.writeHead(500); res.end('error') }
+})
+if (process.argv[1] && import.meta.url === new URL('file://' + process.argv[1]).href) {
+  if (!ADMIN_PASSWORD || ADMIN_PASSWORD.length < 12) { console.error('Set ADMIN_PASSWORD (12+ chars)'); process.exit(1) }
+  server.listen(PORT, () => console.log('monitor listening on', PORT)); process.on('SIGTERM', () => { save(); process.exit(0) })
+}
