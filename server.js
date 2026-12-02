@@ -6,12 +6,14 @@ import crypto from 'node:crypto'
 
 const PORT = Number(process.env.PORT || 8080)
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || ''
+const ADMIN_TOKEN = process.env.ADMIN_TOKEN || ''
+const DEFAULT_MSG = 'This version is no longer available. Please download the new version. / هذا الإصدار لم يعد متاحا. يرجى تنزيل الإصدار الجديد.'
 const DATA = process.env.DATA_FILE || './data.json'
 const LIVE_MS = Number(process.env.LIVE_MS || 15 * 60 * 1000) // "live" = heartbeat within this window (app pings every 10 min)
 const MAX_IDS = 200000
 const ID_RE = /^[a-f0-9]{32}$/, VER_RE = /^\d{1,3}\.\d{1,3}\.\d{1,3}(?:-[A-Za-z0-9.]{1,16})?$/
 
-let state = { installs: {}, kill: { active: false, mode: 'message', message: '', updated: 0 } }
+let state = { installs: {}, kill: { active: false, mode: 'message', message: DEFAULT_MSG, updated: 0 } }
 try { state = { ...state, ...JSON.parse(fs.readFileSync(DATA, 'utf8')) } } catch { /* first run */ }
 let dirty = false
 const save = () => { if (!dirty) return; dirty = false; try { fs.writeFileSync(DATA + '.tmp', JSON.stringify(state)); fs.renameSync(DATA + '.tmp', DATA) } catch { /* disk may be read-only; counts then live in memory */ } }
@@ -30,7 +32,7 @@ export function stats(now = Date.now()) {
 }
 export const getKill = () => state.kill
 export function setKill(active, mode, message) {
-  state.kill = { active: !!active, mode: mode === 'block' ? 'block' : 'message', message: String(message || '').slice(0, 500), updated: Date.now() }; dirty = true; save(); return state.kill
+  state.kill = { active: !!active, mode: mode === 'block' ? 'block' : 'message', message: String(message || state.kill.message || DEFAULT_MSG).slice(0, 500), updated: Date.now() }; dirty = true; save(); return state.kill
 }
 
 const buckets = new Map() // global (not per-IP: we never read IPs) flood guard
@@ -72,6 +74,16 @@ export const server = http.createServer(async (req, res) => {
       let o; try { o = JSON.parse(await body(req)) } catch { return json(res, 400, { ok: false }) }
       if (!heartbeat(o.id, o.v, now)) return json(res, 400, { ok: false })
       const k = getKill(); return json(res, 200, { ok: true, kill: k.active ? { mode: k.mode, message: k.message } : null })
+    }
+    if (u.pathname.startsWith('/api/')) {
+      const h = req.headers.authorization || ''
+      if (!ADMIN_TOKEN || !h.startsWith('Bearer ') || !eq(h.slice(7), ADMIN_TOKEN)) return json(res, 401, { ok: false })
+      if (u.pathname === '/api/stats' && req.method === 'GET') return json(res, 200, { ...stats(now), kill: getKill() })
+      if (u.pathname === '/api/kill' && req.method === 'POST') {
+        let o; try { o = JSON.parse(await body(req)) } catch { return json(res, 400, { ok: false }) }
+        if (!o || typeof o.active !== 'boolean') return json(res, 400, { ok: false })
+        return json(res, 200, setKill(o.active, o.mode, o.message))
+      }
     }
     if (u.pathname.startsWith('/admin')) {
       if (!authed(req)) { res.writeHead(401, { 'www-authenticate': 'Basic realm="Drawinger monitor"', 'content-type': 'text/plain' }); return res.end('Login required') }
