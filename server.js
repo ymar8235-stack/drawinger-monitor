@@ -7,15 +7,19 @@ import crypto from 'node:crypto'
 const PORT = Number(process.env.PORT || 8080)
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || ''
 const ADMIN_TOKEN = process.env.ADMIN_TOKEN || ''
-const DEFAULT_MSG = 'This version is no longer available. Please download the new version. / هذا الإصدار لم يعد متاحا. يرجى تنزيل الإصدار الجديد.'
+const DEFAULT_MSG = "الإصدار اللي معاك وقف خلاص. نزّل النسخة الجديدة 1.0.2 من دراوينجر وكمّل شغلك عادي، وملفاتك المحفوظة مش هتتأثر.\nالموقع: drawinger.pages.dev\nلينك التحميل المباشر:\nhttps://github.com/ymar8235-stack/drawinger-ai-design-studio/releases/download/v1.0.2/Drawinger-Setup-1.0.2.exe"
+const DEFAULT_ONLY_BELOW = process.env.KILL_ONLY_BELOW || '1.0.2' // scope kept in the default state, so a restart can't widen a stop to every version
+// The Telegram bot's stop button still sends its own old default text (no link). Treating that exact
+// text as "no message given" keeps the message configured here, so pressing stop from the bot shows it.
+const LEGACY_BOT_MSG = "هذه النسخة لم تعد متاحة. حمّل النسخة الجديدة.\nThis version is unavailable. Please download the new version."
 const DATA = process.env.DATA_FILE || './data.json'
 const LIVE_MS = Number(process.env.LIVE_MS || 15 * 60 * 1000) // "live" = heartbeat within this window (app pings every 10 min)
 const MAX_IDS = 200000
 const ID_RE = /^[a-f0-9]{32}$/, VER_RE = /^\d{1,3}\.\d{1,3}\.\d{1,3}(?:-[A-Za-z0-9.]{1,16})?$/
 
-let state = { installs: {}, kill: { active: false, mode: 'message', message: DEFAULT_MSG, only_below: null, updated: 0 } }
+let state = { installs: {}, kill: { active: false, mode: 'message', message: DEFAULT_MSG, only_below: DEFAULT_ONLY_BELOW, updated: 0 } }
 try { state = { ...state, ...JSON.parse(fs.readFileSync(DATA, 'utf8')) } } catch { /* first run */ }
-if (!state.kill || typeof state.kill !== 'object') state.kill = { active: false, mode: 'message', message: DEFAULT_MSG, only_below: null, updated: 0 }
+if (!state.kill || typeof state.kill !== 'object') state.kill = { active: false, mode: 'message', message: DEFAULT_MSG, only_below: DEFAULT_ONLY_BELOW, updated: 0 }
 if (!('only_below' in state.kill)) state.kill.only_below = null // old data files: no scoping, exactly as before
 let dirty = false
 const save = () => { if (!dirty) return; dirty = false; try { fs.writeFileSync(DATA + '.tmp', JSON.stringify(state)); fs.renameSync(DATA + '.tmp', DATA) } catch { /* disk may be read-only; counts then live in memory */ } }
@@ -124,13 +128,14 @@ export const server = http.createServer(async (req, res) => {
       if (u.pathname === '/api/kill' && req.method === 'POST') {
         let o; try { o = JSON.parse(await body(req)) } catch { return json(res, 400, { ok: false }) }
         if (!o || typeof o.active !== 'boolean') return json(res, 400, { ok: false })
+        const msg = typeof o.message === 'string' && o.message.trim() === LEGACY_BOT_MSG ? undefined : o.message
         let only // undefined = keep the stored scope, so a caller that never sends it can't widen a scoped switch to everyone
         if ('only_below' in o) {
           if (o.only_below === null || o.only_below === '') only = null
           else if (typeof o.only_below === 'string' && parseVer(o.only_below)) only = o.only_below
           else return json(res, 400, { ok: false, error: 'only_below must be a version like 1.0.2, or empty/null to clear' })
         }
-        return json(res, 200, setKill(o.active, o.mode, o.message, only))
+        return json(res, 200, setKill(o.active, o.mode, msg, only))
       }
     }
     if (u.pathname.startsWith('/admin')) {
