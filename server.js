@@ -1,4 +1,4 @@
-// Drawinger monitor: anonymous heartbeat counter + password-protected dashboard + global kill/message switch. No dependencies (Node 18+).
+// Drawinger monitor: anonymous heartbeat counter + password-protected dashboard + kill/message switch. No dependencies (Node 18+).
 // Privacy: a heartbeat carries only a random install id and the app version. IP addresses and user agents are never read, logged or stored.
 import http from 'node:http'
 import fs from 'node:fs'
@@ -13,11 +13,31 @@ const LIVE_MS = Number(process.env.LIVE_MS || 15 * 60 * 1000) // "live" = heartb
 const MAX_IDS = 200000
 const ID_RE = /^[a-f0-9]{32}$/, VER_RE = /^\d{1,3}\.\d{1,3}\.\d{1,3}(?:-[A-Za-z0-9.]{1,16})?$/
 
-let state = { installs: {}, kill: { active: false, mode: 'message', message: DEFAULT_MSG, updated: 0 } }
+let state = { installs: {}, kill: { active: false, mode: 'message', message: DEFAULT_MSG, only_below: null, updated: 0 } }
 try { state = { ...state, ...JSON.parse(fs.readFileSync(DATA, 'utf8')) } } catch { /* first run */ }
+if (!state.kill || typeof state.kill !== 'object') state.kill = { active: false, mode: 'message', message: DEFAULT_MSG, only_below: null, updated: 0 }
+if (!('only_below' in state.kill)) state.kill.only_below = null // old data files: no scoping, exactly as before
 let dirty = false
 const save = () => { if (!dirty) return; dirty = false; try { fs.writeFileSync(DATA + '.tmp', JSON.stringify(state)); fs.renameSync(DATA + '.tmp', DATA) } catch { /* disk may be read-only; counts then live in memory */ } }
 setInterval(save, 30000).unref()
+
+// ---- version compare: 1.0.10 is newer than 1.0.2 (numeric, not string) ----
+export function parseVer(v) {
+  if (typeof v !== 'string') return null
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?:-([A-Za-z0-9.]+))?$/.exec(v.trim())
+  if (!m) return null
+  return { n: [Number(m[1]), Number(m[2]), Number(m[3])], pre: m[4] || '' }
+}
+// -1 = a older, 0 = same, 1 = a newer; null when either side is not a version
+export function compareVersions(a, b) {
+  const x = parseVer(a), y = parseVer(b)
+  if (!x || !y) return null
+  for (let i = 0; i < 3; i++) if (x.n[i] !== y.n[i]) return x.n[i] < y.n[i] ? -1 : 1
+  if (x.pre === y.pre) return 0
+  if (!x.pre) return 1 // 1.0.2 > 1.0.2-beta
+  if (!y.pre) return -1
+  return x.pre < y.pre ? -1 : 1
+}
 
 export function heartbeat(id, v, now = Date.now()) {
   if (typeof id !== 'string' || !ID_RE.test(id) || typeof v !== 'string' || !VER_RE.test(v)) return false
@@ -31,8 +51,23 @@ export function stats(now = Date.now()) {
   return { live, total, versions, daily }
 }
 export const getKill = () => state.kill
-export function setKill(active, mode, message) {
-  state.kill = { active: !!active, mode: mode === 'block' ? 'block' : 'message', message: String(message || state.kill.message || DEFAULT_MSG).slice(0, 500), updated: Date.now() }; dirty = true; save(); return state.kill
+const scopedTo = k => (typeof k.only_below === 'string' && k.only_below !== '' ? k.only_below : null)
+// the kill object a given install should receive, or null. No only_below = today's behaviour (everyone).
+export function killFor(v, k = getKill()) {
+  if (!k.active) return null
+  const below = scopedTo(k)
+  if (!below) return { mode: k.mode, message: k.message }
+  const cmp = compareVersions(v, below)
+  if (cmp === null || cmp < 0) return { mode: k.mode, message: k.message } // missing/unparseable counts as old
+  return null
+}
+// onlyBelow: undefined = keep the stored scope, null/'' = clear it, version string = set it
+export function setKill(active, mode, message, onlyBelow) {
+  const prev = state.kill || {}
+  let scope = prev.only_below === undefined ? null : prev.only_below
+  if (onlyBelow === null || onlyBelow === '') scope = null
+  else if (typeof onlyBelow === 'string') { const p = parseVer(onlyBelow); if (!p) throw new Error('bad only_below'); scope = onlyBelow.trim() }
+  state.kill = { active: !!active, mode: mode === 'block' ? 'block' : 'message', message: String(message || prev.message || DEFAULT_MSG).slice(0, 500), only_below: scope, updated: Date.now() }; dirty = true; save(); return state.kill
 }
 
 const buckets = new Map() // global (not per-IP: we never read IPs) flood guard
@@ -51,13 +86,15 @@ const json = (res, code, o, extra = {}) => { res.writeHead(code, { 'content-type
 function dashboard() {
   const s = stats(), k = getKill(), rows = Object.entries(s.versions).sort().map(([v, n]) => `<tr><td>${esc(v)}</td><td>${n}</td></tr>`).join('')
   const days = Object.entries(s.daily).sort().slice(-14).map(([d, n]) => `<tr><td>${esc(d)}</td><td>${n}</td></tr>`).join('')
+  const scope = scopedTo(k)
   return `<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>Drawinger monitor</title>
-<style>body{font:16px system-ui;background:#16171b;color:#eee;max-width:640px;margin:24px auto;padding:0 16px}h1{color:#ff6a00}.c{display:flex;gap:12px}.b{flex:1;background:#23252b;border-radius:12px;padding:16px;text-align:center}.b b{display:block;font-size:40px;color:#ff6a00}table{width:100%;border-collapse:collapse;margin:8px 0}td{border-bottom:1px solid #333;padding:6px}textarea,select,button{font:inherit;width:100%;margin:6px 0;padding:8px;border-radius:8px;border:1px solid #444;background:#23252b;color:#eee}button{background:#ff6a00;color:#000;border:0;font-weight:700}</style>
+<style>body{font:16px system-ui;background:#16171b;color:#eee;max-width:640px;margin:24px auto;padding:0 16px}h1{color:#ff6a00}.c{display:flex;gap:12px}.b{flex:1;background:#23252b;border-radius:12px;padding:16px;text-align:center}.b b{display:block;font-size:40px;color:#ff6a00}table{width:100%;border-collapse:collapse;margin:8px 0}td{border-bottom:1px solid #333;padding:6px}textarea,select,button,input{font:inherit;width:100%;margin:6px 0;padding:8px;border-radius:8px;border:1px solid #444;background:#23252b;color:#eee}button{background:#ff6a00;color:#000;border:0;font-weight:700}</style>
 <h1>Drawinger monitor</h1><div class=c><div class=b><b>${s.live}</b>live now</div><div class=b><b>${s.total}</b>total installs seen</div></div>
 <h3>Versions</h3><table>${rows || '<tr><td>none yet</td></tr>'}</table><h3>Last 14 days (installs by last seen day)</h3><table>${days || '<tr><td>none yet</td></tr>'}</table>
-<h3>Kill / message switch (everyone)</h3><p>Now: <b>${k.active ? 'ON (' + esc(k.mode) + ')' : 'off'}</b> ${esc(k.message)}</p>
+<h3>Kill / message switch ${scope ? '(only versions older than ' + esc(scope) + ')' : '(everyone)'}</h3><p>Now: <b>${k.active ? 'ON (' + esc(k.mode) + ')' : 'off'}</b> ${esc(k.message)}</p>
 <form method=post action=/admin/kill><input type=hidden name=csrf value="${csrfToken()}"><select name=active><option value=0${k.active ? '' : ' selected'}>Off</option><option value=1${k.active ? ' selected' : ''}>On</option></select>
 <select name=mode><option value=message${k.mode === 'message' ? ' selected' : ''}>Show message only</option><option value=block${k.mode === 'block' ? ' selected' : ''}>Block the app with the message</option></select>
+<input name=only_below value="${esc(scope || '')}" placeholder="Only versions older than, e.g. 1.0.2 (empty = everyone)">
 <textarea name=message rows=3 maxlength=500 placeholder="Message shown to users">${esc(k.message)}</textarea><button>Save</button></form>
 <p style="color:#888;font-size:13px">Counts are anonymous random install ids. No IPs are stored. Live = heartbeat within ${Math.round(LIVE_MS / 60000)} min.</p>`
 }
@@ -72,8 +109,13 @@ export const server = http.createServer(async (req, res) => {
     if (u.pathname === '/v1/hb' && req.method === 'POST') {
       if (!floodOk(now)) return json(res, 429, { ok: false })
       let o; try { o = JSON.parse(await body(req)) } catch { return json(res, 400, { ok: false }) }
-      if (!heartbeat(o.id, o.v, now)) return json(res, 400, { ok: false })
-      const k = getKill(); return json(res, 200, { ok: true, kill: k.active ? { mode: k.mode, message: k.message } : null })
+      const idOk = typeof o.id === 'string' && ID_RE.test(o.id)
+      const vOk = typeof o.v === 'string' && VER_RE.test(o.v)
+      if (idOk && vOk) { if (!heartbeat(o.id, o.v, now)) return json(res, 400, { ok: false }) }
+      const kill = killFor(o.v)
+      // an install with a missing/unparseable version is not counted, but when the switch is scoped it is still told to update
+      if (!idOk || (!vOk && !kill)) return json(res, 400, { ok: false })
+      return json(res, 200, { ok: true, kill })
     }
     if (u.pathname.startsWith('/api/')) {
       const h = req.headers.authorization || ''
@@ -82,7 +124,13 @@ export const server = http.createServer(async (req, res) => {
       if (u.pathname === '/api/kill' && req.method === 'POST') {
         let o; try { o = JSON.parse(await body(req)) } catch { return json(res, 400, { ok: false }) }
         if (!o || typeof o.active !== 'boolean') return json(res, 400, { ok: false })
-        return json(res, 200, setKill(o.active, o.mode, o.message))
+        let only // undefined = keep the stored scope, so a caller that never sends it can't widen a scoped switch to everyone
+        if ('only_below' in o) {
+          if (o.only_below === null || o.only_below === '') only = null
+          else if (typeof o.only_below === 'string' && parseVer(o.only_below)) only = o.only_below
+          else return json(res, 400, { ok: false, error: 'only_below must be a version like 1.0.2, or empty/null to clear' })
+        }
+        return json(res, 200, setKill(o.active, o.mode, o.message, only))
       }
     }
     if (u.pathname.startsWith('/admin')) {
@@ -91,7 +139,9 @@ export const server = http.createServer(async (req, res) => {
       if (u.pathname === '/admin/kill' && req.method === 'POST') {
         const f = new URLSearchParams(await body(req))
         if (!eq(f.get('csrf') || '', csrfToken())) { res.writeHead(403); return res.end('bad token') }
-        setKill(f.get('active') === '1', f.get('mode'), f.get('message')); res.writeHead(303, { location: '/admin' }); return res.end()
+        const onlyRaw = f.get('only_below')
+        try { setKill(f.get('active') === '1', f.get('mode'), f.get('message'), onlyRaw === null ? undefined : onlyRaw.trim()) } catch { res.writeHead(400, { 'content-type': 'text/plain' }); return res.end('only_below must be a version like 1.0.2') }
+        res.writeHead(303, { location: '/admin' }); return res.end()
       }
       if (u.pathname === '/admin/stats.json') return json(res, 200, stats(now))
     }
