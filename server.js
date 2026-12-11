@@ -65,6 +65,16 @@ setInterval(save, 30000).unref()
 // only the random install id, its first/last seen time and the app version are stored.
 const BOOT_AT = Date.now()
 const GH_TOKEN = process.env.GITHUB_TOKEN || ''
+// The state file lives in a PUBLIC repo, so it must never contain a raw install id. Devices are keyed in
+// memory by HMAC-SHA256(id, salt) truncated to 16 hex: the same id always maps to the same key, so dedupe,
+// live counts and since-boot counts are exact across restarts, while the published file only holds a
+// keyed hash that cannot be tied back to a device. Without the salt nothing per-device is published at all.
+const STATE_SALT = process.env.STATE_SALT || ''
+// hashed keys are 'h' + 16 hex, so a stored key can never be mistaken for a raw id (an id may itself be 16 hex)
+const HASH_RE = /^h[0-9a-f]{16}$/
+const deviceKey = id => STATE_SALT
+  ? 'h' + crypto.createHmac('sha256', STATE_SALT).update(String(id)).digest('hex').slice(0, 16)
+  : String(id) // no salt: in memory only, and never written to the repo (see ghFlush)
 const GH_REPO = process.env.GITHUB_STATE_REPO || 'ymar8235-stack/drawinger-monitor'
 const GH_PATH = process.env.GITHUB_STATE_PATH || 'state/installs.json'
 const GH_BRANCH = process.env.GITHUB_STATE_BRANCH || 'main'
@@ -85,9 +95,15 @@ async function ghLoad() {
     const d = JSON.parse(Buffer.from(String(o.content || ''), 'base64').toString('utf8') || '{}')
     const inst = d && d.installs && typeof d.installs === 'object' ? d.installs : {}
     for (const k in inst) {
-      const g = inst[k], l = state.installs[k]
+      if (!STATE_SALT) break            // no salt: nothing per-device is read back (and nothing is written)
+      const g = inst[k]
       if (!g || typeof g.l !== 'number') continue
-      if (!l) state.installs[k] = { f: typeof g.f === 'number' ? g.f : g.l, l: g.l, v: typeof g.v === 'string' ? g.v : '' }
+      // rows written before the salt existed hold the raw install id: hash it here, in memory, so counts and
+      // dedupe survive the switch while the next flush republishes only hashed keys
+      const key = HASH_RE.test(k) ? k : deviceKey(k)
+      if (key !== k) ghDirty = true
+      const l = state.installs[key]
+      if (!l) state.installs[key] = { f: typeof g.f === 'number' ? g.f : g.l, l: g.l, v: typeof g.v === 'string' ? g.v : '' }
       else { if (typeof g.f === 'number' && g.f < l.f) l.f = g.f; if (g.l > l.l) l.l = g.l }
     }
     if (d.kill && typeof d.kill === 'object' && Number(d.kill.updated || 0) > Number(state.kill.updated || 0)) state.kill = d.kill
@@ -100,12 +116,16 @@ async function ghFlush() {
   if (!GH_TOKEN || !ghDirty || ghBusy) return
   ghBusy = true
   try {
-    const payload = JSON.stringify({ installs: state.installs, ...(state.kill.updated ? { kill: state.kill } : {}), saved: Date.now() })
+    const snap = stats()
+    const body = STATE_SALT
+      ? { installs: state.installs, versions: snap.versions, daily: snap.daily, total: snap.total }
+      : { aggregates: { total: snap.total, versions: snap.versions, daily: snap.daily } } // no salt: no per-device rows at all
+    const payload = JSON.stringify({ ...body, ...(state.kill.updated ? { kill: state.kill } : {}), saved: Date.now() })
     const r = await fetch(GH_API, {
       method: 'PUT',
       headers: { ...ghHeaders(), 'content-type': 'application/json' },
       signal: AbortSignal.timeout(12000),
-      body: JSON.stringify({ message: `state ${new Date().toISOString()} (${Object.keys(state.installs).length} installs)`, content: Buffer.from(payload).toString('base64'), branch: GH_BRANCH, ...(ghSha ? { sha: ghSha } : {}) }),
+      body: JSON.stringify({ message: `state ${new Date().toISOString()} (${snap.total} installs${STATE_SALT ? '' : ', aggregates only'})`, content: Buffer.from(payload).toString('base64'), branch: GH_BRANCH, ...(ghSha ? { sha: ghSha } : {}) }),
     })
     if (r.status === 409 || r.status === 422) { ghNote(false, 'sha conflict, reloading'); await ghLoad(); return }
     if (!r.ok) throw new Error('save HTTP ' + r.status)
@@ -139,15 +159,15 @@ export function compareVersions(a, b) {
 
 export function heartbeat(id, v, now = Date.now()) {
   if (typeof id !== 'string' || !ID_RE.test(id) || typeof v !== 'string' || !VER_RE.test(v)) return false
-  const cur = state.installs[id]
-  if (!cur) { if (Object.keys(state.installs).length >= MAX_IDS) return false; state.installs[id] = { f: now, l: now, v } } else { cur.l = now; cur.v = v }
+  const cur = state.installs[deviceKey(id)]
+  if (!cur) { if (Object.keys(state.installs).length >= MAX_IDS) return false; state.installs[deviceKey(id)] = { f: now, l: now, v } } else { cur.l = now; cur.v = v }
   dirty = true; ghDirty = true; return true
 }
 export function stats(now = Date.now()) {
   let live = 0, total = 0, sinceBoot = 0; const versions = {}, daily = {}
   for (const k in state.installs) { const i = state.installs[k]; total++; if (now - i.l <= LIVE_MS) live++; if (i.f >= BOOT_AT) sinceBoot++; versions[i.v] = (versions[i.v] || 0) + 1; const d = new Date(i.l).toISOString().slice(0, 10); daily[d] = (daily[d] || 0) + 1 }
   const today = new Date(now).toISOString().slice(0, 10)
-  return { live, total, since_boot: sinceBoot, boot: BOOT_AT, versions, daily, today: daily[today] || 0, rejects: getRejects(), store: { durable: !!GH_TOKEN, loaded: ghLoaded, ok: ghLast.ok, at: ghLast.at, error: ghLast.error, repo: GH_REPO, path: GH_PATH } }
+  return { live, total, since_boot: sinceBoot, boot: BOOT_AT, versions, daily, today: daily[today] || 0, rejects: getRejects(), store: { durable: !!GH_TOKEN, loaded: ghLoaded, ok: ghLast.ok, at: ghLast.at, error: ghLast.error, repo: GH_REPO, path: GH_PATH, hashed: !!STATE_SALT } }
 }
 export const getKill = () => state.kill
 const scopedTo = k => (typeof k.only_below === 'string' && k.only_below !== '' ? k.only_below : null)
