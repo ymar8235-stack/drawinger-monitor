@@ -16,6 +16,34 @@ const DATA = process.env.DATA_FILE || './data.json'
 const LIVE_MS = Number(process.env.LIVE_MS || 15 * 60 * 1000) // "live" = heartbeat within this window (app pings every 10 min)
 const MAX_IDS = 200000
 const ID_RE = /^[a-f0-9]{32}$/, VER_RE = /^\d{1,3}\.\d{1,3}\.\d{1,3}(?:-[A-Za-z0-9.]{1,16})?$/
+// The app's client is not published, so accept the shapes a device id and a version realistically come in
+// (UUID with dashes, upper case hex, "v1.0.2", "1.0.2.0") and normalise them. Anything still unreadable is
+// counted, not silently dropped, so the dashboard can say why installs are missing.
+function normId(id) {
+  if (typeof id !== 'string') return null
+  const s = id.trim().toLowerCase().replace(/-/g, '')
+  return ID_RE.test(s) ? s : null
+}
+function normVer(v) {
+  if (typeof v !== 'string') return null
+  const m = /^v?(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?:\.\d{1,4})?(?:[-+][A-Za-z0-9.]{1,16})?$/i.exec(v.trim())
+  if (!m) return null
+  const out = `${Number(m[1])}.${Number(m[2])}.${Number(m[3])}`
+  return VER_RE.test(out) ? out : null
+}
+const rejects = { badId: 0, badVersion: 0, badJson: 0, flood: 0, full: 0 }
+const rejectSamples = []
+function reject(reason, o = {}) {
+  if (rejects[reason] !== undefined) rejects[reason]++
+  if (rejectSamples.length < 8) {
+    const id = typeof o.id === 'string' ? o.id : ''
+    const shape = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-/.test(id) ? 'uuid'
+      : /^[0-9a-fA-F]{32}$/.test(id) ? 'hex32'
+      : id ? `other:${id.length}` : 'missing'
+    rejectSamples.push({ at: Date.now(), reason, idShape: shape, v: typeof o.v === 'string' ? o.v.slice(0, 24) : typeof o.v })
+  }
+}
+export const getRejects = () => ({ counts: { ...rejects }, samples: rejectSamples.slice() })
 
 let state = { installs: {}, kill: { active: false, mode: 'message', message: DEFAULT_MSG, only_below: DEFAULT_ONLY_BELOW, updated: 0 } }
 try { state = { ...state, ...JSON.parse(fs.readFileSync(DATA, 'utf8')) } } catch { /* first run */ }
@@ -52,7 +80,8 @@ export function heartbeat(id, v, now = Date.now()) {
 export function stats(now = Date.now()) {
   let live = 0, total = 0; const versions = {}, daily = {}
   for (const k in state.installs) { const i = state.installs[k]; total++; if (now - i.l <= LIVE_MS) live++; versions[i.v] = (versions[i.v] || 0) + 1; const d = new Date(i.l).toISOString().slice(0, 10); daily[d] = (daily[d] || 0) + 1 }
-  return { live, total, versions, daily }
+  const today = new Date(now).toISOString().slice(0, 10)
+  return { live, total, versions, daily, today: daily[today] || 0, rejects: getRejects() }
 }
 export const getKill = () => state.kill
 const scopedTo = k => (typeof k.only_below === 'string' && k.only_below !== '' ? k.only_below : null)
@@ -111,12 +140,14 @@ export const server = http.createServer(async (req, res) => {
     if (req.method === 'OPTIONS') { res.writeHead(204, { 'access-control-allow-origin': '*', 'access-control-allow-methods': 'POST, GET', 'access-control-allow-headers': 'content-type' }); return res.end() }
     if (u.pathname === '/health') return json(res, 200, { ok: true })
     if (u.pathname === '/v1/hb' && req.method === 'POST') {
-      if (!floodOk(now)) return json(res, 429, { ok: false })
-      let o; try { o = JSON.parse(await body(req)) } catch { return json(res, 400, { ok: false }) }
-      const idOk = typeof o.id === 'string' && ID_RE.test(o.id)
-      const vOk = typeof o.v === 'string' && VER_RE.test(o.v)
-      if (idOk && vOk) { if (!heartbeat(o.id, o.v, now)) return json(res, 400, { ok: false }) }
-      const kill = killFor(o.v)
+      if (!floodOk(now)) { reject('flood'); return json(res, 429, { ok: false }) }
+      let o; try { o = JSON.parse(await body(req)) } catch { reject('badJson'); return json(res, 400, { ok: false }) }
+      const id = normId(o.id), v = normVer(o.v)
+      const idOk = !!id, vOk = !!v
+      if (!idOk) reject('badId', o)
+      if (!vOk) reject('badVersion', o)
+      if (idOk && vOk) { if (!heartbeat(id, v, now)) { reject('full', o); return json(res, 400, { ok: false }) } }
+      const kill = killFor(v || o.v)
       // an install with a missing/unparseable version is not counted, but when the switch is scoped it is still told to update
       if (!idOk || (!vOk && !kill)) return json(res, 400, { ok: false })
       return json(res, 200, { ok: true, kill })
