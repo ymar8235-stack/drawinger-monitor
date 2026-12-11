@@ -53,6 +53,66 @@ let dirty = false
 const save = () => { if (!dirty) return; dirty = false; try { fs.writeFileSync(DATA + '.tmp', JSON.stringify(state)); fs.renameSync(DATA + '.tmp', DATA) } catch { /* disk may be read-only; counts then live in memory */ } }
 setInterval(save, 30000).unref()
 
+// ---- durable state in GitHub ----
+// Render's free disk is wiped on every restart, so the install list and the stop switch also live in a
+// JSON file in this repo, loaded on boot and written back when it changes. A heartbeat is anonymous:
+// only the random install id, its first/last seen time and the app version are stored.
+const BOOT_AT = Date.now()
+const GH_TOKEN = process.env.GITHUB_TOKEN || ''
+const GH_REPO = process.env.GITHUB_STATE_REPO || 'ymar8235-stack/drawinger-monitor'
+const GH_PATH = process.env.GITHUB_STATE_PATH || 'state/installs.json'
+const GH_BRANCH = process.env.GITHUB_STATE_BRANCH || 'main'
+const GH_API = `https://api.github.com/repos/${GH_REPO}/contents/${GH_PATH}`
+let ghSha = null, ghDirty = false, ghBusy = false, ghLoaded = false
+let ghLast = { at: 0, ok: null, error: '' }
+const ghHeaders = () => ({ authorization: `Bearer ${GH_TOKEN}`, accept: 'application/vnd.github+json', 'user-agent': 'drawinger-monitor' })
+const ghNote = (ok, error = '') => { ghLast = { at: Date.now(), ok, error: String(error || '').slice(0, 140) } }
+
+async function ghLoad() {
+  if (!GH_TOKEN) return ghNote(false, 'no GITHUB_TOKEN')
+  try {
+    const r = await fetch(`${GH_API}?ref=${encodeURIComponent(GH_BRANCH)}`, { headers: ghHeaders(), signal: AbortSignal.timeout(8000) })
+    if (r.status === 404) { ghSha = null; ghDirty = true; ghLoaded = true; return ghNote(true, '') } // first run: the next flush creates it
+    if (!r.ok) throw new Error('load HTTP ' + r.status)
+    const o = await r.json()
+    ghSha = o.sha || null
+    const d = JSON.parse(Buffer.from(String(o.content || ''), 'base64').toString('utf8') || '{}')
+    const inst = d && d.installs && typeof d.installs === 'object' ? d.installs : {}
+    for (const k in inst) {
+      const g = inst[k], l = state.installs[k]
+      if (!g || typeof g.l !== 'number') continue
+      if (!l) state.installs[k] = { f: typeof g.f === 'number' ? g.f : g.l, l: g.l, v: typeof g.v === 'string' ? g.v : '' }
+      else { if (typeof g.f === 'number' && g.f < l.f) l.f = g.f; if (g.l > l.l) l.l = g.l }
+    }
+    if (d.kill && typeof d.kill === 'object' && Number(d.kill.updated || 0) > Number(state.kill.updated || 0)) state.kill = d.kill
+    dirty = true; save() // keep the local copy in step for the life of this instance
+    ghLoaded = true; ghNote(true, '')
+  } catch (e) { ghNote(false, e && e.message) }
+}
+
+async function ghFlush() {
+  if (!GH_TOKEN || !ghDirty || ghBusy) return
+  ghBusy = true
+  try {
+    const payload = JSON.stringify({ installs: state.installs, kill: state.kill, saved: Date.now() })
+    const r = await fetch(GH_API, {
+      method: 'PUT',
+      headers: { ...ghHeaders(), 'content-type': 'application/json' },
+      signal: AbortSignal.timeout(12000),
+      body: JSON.stringify({ message: `state ${new Date().toISOString()} (${Object.keys(state.installs).length} installs)`, content: Buffer.from(payload).toString('base64'), branch: GH_BRANCH, ...(ghSha ? { sha: ghSha } : {}) }),
+    })
+    if (r.status === 409 || r.status === 422) { ghNote(false, 'sha conflict, reloading'); await ghLoad(); return }
+    if (!r.ok) throw new Error('save HTTP ' + r.status)
+    const o = await r.json()
+    ghSha = (o.content && o.content.sha) || ghSha
+    ghDirty = false; ghLoaded = true; ghNote(true, '')
+  } catch (e) { ghNote(false, e && e.message) }
+  finally { ghBusy = false }
+}
+
+ghLoad()
+setInterval(() => { ghFlush() }, 15000).unref()
+
 // ---- version compare: 1.0.10 is newer than 1.0.2 (numeric, not string) ----
 export function parseVer(v) {
   if (typeof v !== 'string') return null
@@ -75,13 +135,13 @@ export function heartbeat(id, v, now = Date.now()) {
   if (typeof id !== 'string' || !ID_RE.test(id) || typeof v !== 'string' || !VER_RE.test(v)) return false
   const cur = state.installs[id]
   if (!cur) { if (Object.keys(state.installs).length >= MAX_IDS) return false; state.installs[id] = { f: now, l: now, v } } else { cur.l = now; cur.v = v }
-  dirty = true; return true
+  dirty = true; ghDirty = true; return true
 }
 export function stats(now = Date.now()) {
-  let live = 0, total = 0; const versions = {}, daily = {}
-  for (const k in state.installs) { const i = state.installs[k]; total++; if (now - i.l <= LIVE_MS) live++; versions[i.v] = (versions[i.v] || 0) + 1; const d = new Date(i.l).toISOString().slice(0, 10); daily[d] = (daily[d] || 0) + 1 }
+  let live = 0, total = 0, sinceBoot = 0; const versions = {}, daily = {}
+  for (const k in state.installs) { const i = state.installs[k]; total++; if (now - i.l <= LIVE_MS) live++; if (i.f >= BOOT_AT) sinceBoot++; versions[i.v] = (versions[i.v] || 0) + 1; const d = new Date(i.l).toISOString().slice(0, 10); daily[d] = (daily[d] || 0) + 1 }
   const today = new Date(now).toISOString().slice(0, 10)
-  return { live, total, versions, daily, today: daily[today] || 0, rejects: getRejects() }
+  return { live, total, since_boot: sinceBoot, boot: BOOT_AT, versions, daily, today: daily[today] || 0, rejects: getRejects(), store: { durable: !!GH_TOKEN, loaded: ghLoaded, ok: ghLast.ok, at: ghLast.at, error: ghLast.error, repo: GH_REPO, path: GH_PATH } }
 }
 export const getKill = () => state.kill
 const scopedTo = k => (typeof k.only_below === 'string' && k.only_below !== '' ? k.only_below : null)
@@ -100,7 +160,7 @@ export function setKill(active, mode, message, onlyBelow) {
   let scope = prev.only_below === undefined ? null : prev.only_below
   if (onlyBelow === null || onlyBelow === '') scope = null
   else if (typeof onlyBelow === 'string') { const p = parseVer(onlyBelow); if (!p) throw new Error('bad only_below'); scope = onlyBelow.trim() }
-  state.kill = { active: !!active, mode: mode === 'block' ? 'block' : 'message', message: String(message || prev.message || DEFAULT_MSG).slice(0, 500), only_below: scope, updated: Date.now() }; dirty = true; save(); return state.kill
+  state.kill = { active: !!active, mode: mode === 'block' ? 'block' : 'message', message: String(message || prev.message || DEFAULT_MSG).slice(0, 500), only_below: scope, updated: Date.now() }; dirty = true; ghDirty = true; save(); return state.kill
 }
 
 const buckets = new Map() // global (not per-IP: we never read IPs) flood guard
@@ -129,7 +189,7 @@ function dashboard() {
 <select name=mode><option value=message${k.mode === 'message' ? ' selected' : ''}>Show message only</option><option value=block${k.mode === 'block' ? ' selected' : ''}>Block the app with the message</option></select>
 <input name=only_below value="${esc(scope || '')}" placeholder="Only versions older than, e.g. 1.0.2 (empty = everyone)">
 <textarea name=message rows=3 maxlength=500 placeholder="Message shown to users">${esc(k.message)}</textarea><button>Save</button></form>
-<p style="color:#888;font-size:13px">Counts are anonymous random install ids. No IPs are stored. Live = heartbeat within ${Math.round(LIVE_MS / 60000)} min.</p>`
+<p style="color:#888;font-size:13px">Counts are anonymous random install ids. No IPs are stored. Live = heartbeat within ${Math.round(LIVE_MS / 60000)} min.<br>Saved in ${esc(GH_REPO)}/${esc(GH_PATH)}: ${GH_TOKEN ? (ghLast.ok === false ? 'failing (' + esc(ghLast.error) + ')' : 'ok') : 'not configured (counts reset on restart)'}. This instance started ${esc(new Date(BOOT_AT).toISOString())}.</p>`
 }
 const csrfSecret = crypto.randomBytes(16).toString('hex')
 function csrfToken() { return crypto.createHmac('sha256', csrfSecret).update('kill').digest('hex') }
@@ -186,5 +246,6 @@ export const server = http.createServer(async (req, res) => {
 })
 if (process.argv[1] && import.meta.url === new URL('file://' + process.argv[1]).href) {
   if (!ADMIN_TOKEN || ADMIN_TOKEN.length < 12) { console.error('Set ADMIN_TOKEN (12+ chars)'); process.exit(1) }
-  server.listen(PORT, () => console.log('monitor listening on', PORT)); process.on('SIGTERM', () => { save(); process.exit(0) })
+  server.listen(PORT, () => console.log('monitor listening on', PORT)); process.on('SIGTERM', () => { save(); ghFlush().finally(() => process.exit(0)); setTimeout(() => process.exit(0), 4000).unref() })
 }
+
